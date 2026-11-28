@@ -1,0 +1,12 @@
+*.blend
+*.blend1
+blender/renders/
+blender/renders_v2/
+renders/
+out/
+node_modules/
+remotion/out/
+*.mp4
+!examples/*.mp4
+.local-blender/
+__pycache__/
