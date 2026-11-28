@@ -1,0 +1,144 @@
+name: Render Blender Test 3s
+
+# Tes 3 detik: 90 frame (1080x1920, 30 fps, EEVEE) dipecah ke
+# 5 job paralel (18 frame per job), lalu job assemble menggabungkan
+# 90 PNG jadi tes-3detik.mp4. Scene dibangun dari
+# blender/build_test.py di tiap job — tidak ada .blend biner di git.
+# Jalan otomatis saat push ke main, atau manual dari tab Actions.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/render-blender-test-3s.yml"
+      - "blender/**"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: 0
+            start: 1
+            end: 18
+          - job: 1
+            start: 19
+            end: 36
+          - job: 2
+            start: 37
+            end: 54
+          - job: 3
+            start: 55
+            end: 72
+          - job: 4
+            start: 73
+            end: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install EGL / Mesa deps + ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl1 libegl-mesa0 libgl1 libglib2.0-0 libxkbcommon0 ffmpeg
+
+      - name: Cache Blender 4.5.3
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-4.5.3-linux-x64
+          key: blender-4.5.3-linux-x64
+
+      - name: Download Blender 4.5.3 LTS
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          # Situs resmi kadang memblokir IP runner; coba mirror bila gagal.
+          curl -fL https://download.blender.org/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz -o /tmp/blender.tar.xz \
+            || curl -fL https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz -o /tmp/blender.tar.xz \
+            || curl -fL https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz -o /tmp/blender.tar.xz
+          tar -xf /tmp/blender.tar.xz -C ~
+
+      - name: Blender version
+        run: ~/blender-4.5.3-linux-x64/blender --version
+
+      - name: Build scene from build_test.py
+        run: ~/blender-4.5.3-linux-x64/blender -b --python blender/build_test.py
+
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        run: |
+          START=$(date +%s)
+          ~/blender-4.5.3-linux-x64/blender -b blender/scene_test.blend -o blender/renders/frame_ -s ${{ matrix.start }} -e ${{ matrix.end }} -a
+          END=$(date +%s)
+          DUR=$((END - START))
+          PER=$(python3 -c "print(f'{$DUR / 18:.2f}')")
+          echo "job=${{ matrix.job }} frames=${{ matrix.start }}-${{ matrix.end }} render_seconds=$DUR seconds_per_frame=$PER" | tee timing-chunk-${{ matrix.job }}.txt
+
+      - name: Verify chunk (must be exactly 18 PNG, 1080x1920)
+        run: |
+          COUNT=$(ls blender/renders/frame_*.png | wc -l)
+          echo "png_count=$COUNT"
+          test "$COUNT" = "18"
+          python3 -c "
+          import glob, struct
+          for p in sorted(glob.glob('blender/renders/frame_*.png')):
+              with open(p, 'rb') as f:
+                  d = f.read(33)
+                  w, h = struct.unpack('>II', d[16:24])
+                  assert (w, h) == (1080, 1920), (p, w, h)
+          print('all 18 PNG are 1080x1920')
+          "
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-test-chunk-${{ matrix.job }}
+          path: |
+            blender/renders/
+            timing-chunk-${{ matrix.job }}.txt
+          retention-days: 7
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download all chunk artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: blender-test-chunk-*
+          path: chunks
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
+
+      - name: Assemble 90 frames into MP4
+        run: |
+          mkdir -p frames
+          find chunks -name 'frame_*.png' -exec cp {} frames/ \;
+          COUNT=$(ls frames/frame_*.png | wc -l)
+          echo "total_png=$COUNT"
+          test "$COUNT" = "90"
+          cat chunks/*/timing-chunk-*.txt || true
+          ffmpeg -y -framerate 30 -i frames/frame_%04d.png \
+            -c:v libx264 -pix_fmt yuv420p -r 30 -movflags +faststart \
+            tes-3detik.mp4
+          ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=width,height,nb_read_frames,r_frame_rate \
+            -show_entries format=duration \
+            -of default=noprint_wrappers=1 tes-3detik.mp4
+
+      - name: Upload final MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tes-3detik-final
+          path: tes-3detik.mp4
+          retention-days: 7
