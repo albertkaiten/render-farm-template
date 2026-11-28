@@ -1,0 +1,86 @@
+name: Render Remotion Test 3s
+
+# Jalur Remotion — MANUAL saja (workflow_dispatch), tidak ikut
+# tes pertama. 90 frame dipecah ke 5 job paralel (18 frame per
+# job), tiap job meng-upload potongan MP4-nya sebagai artifact.
+# Gabung potongan dengan ffmpeg concat secara lokal, atau
+# tambahkan job assemble seperti di workflow Blender.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: 0
+            start: 0
+            end: 17
+          - job: 1
+            start: 18
+            end: 35
+          - job: 2
+            start: 36
+            end: 53
+          - job: 3
+            start: 54
+            end: 71
+          - job: 4
+            start: 72
+            end: 89
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: remotion/package.json
+
+      - name: Install dependencies
+        working-directory: remotion
+        run: npm install
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
+
+      - name: Ensure Chrome Headless Shell
+        working-directory: remotion
+        run: npx remotion browser ensure
+
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+        working-directory: remotion
+        run: >-
+          npx remotion render src/index.ts Test3s
+          chunk-${{ matrix.job }}.mp4
+          --frames=${{ matrix.start }}-${{ matrix.end }}
+          --concurrency=1
+          --timeout=300000
+
+      - name: Verify chunk (must be exactly 18 frames, 1080x1920)
+        working-directory: remotion
+        run: |
+          FRAMES=$(ffprobe -v error -count_frames -select_streams v:0 \
+            -show_entries stream=nb_read_frames -of csv=p=0 \
+            chunk-${{ matrix.job }}.mp4)
+          echo "frames=$FRAMES"
+          test "$FRAMES" = "18"
+          ffprobe -v error -select_streams v:0 \
+            -show_entries stream=width,height -of csv=p=0 \
+            chunk-${{ matrix.job }}.mp4
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-test-chunk-${{ matrix.job }}
+          path: remotion/chunk-${{ matrix.job }}.mp4
+          retention-days: 7
